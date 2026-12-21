@@ -1,0 +1,105 @@
+name: Build Lavender KSU Kernel
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_variant:
+        description: 'Root variant'
+        required: true
+        default: 'ksunext'
+        type: choice
+        options: [ksunext, backslash, sukisu, resukisu, clean]
+      kernel_branch:
+        description: 'Kernel source branch (kosong = auto-detect)'
+        required: false
+        default: ''
+      kernel_ver:
+        description: 'Label versi untuk zip'
+        required: false
+        default: 'X1.0-ksu'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout (AK3 template ini)
+        uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          # clang-13 = teruji utk kernel 4.4 (Proton 13 KukuBima). clang baru sering gagal di olddefconfig 4.4.
+          sudo apt-get install -y build-essential bc bison flex libssl-dev zip curl python3 \
+            clang-13 lld-13 gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi binutils-aarch64-linux-gnu
+
+      - name: Clone kernel source
+        run: |
+          git clone --depth=1 https://github.com/Sa-Sajjad/kernel_xiaomi_lavender.git kernel || git clone https://github.com/Sa-Sajjad/kernel_xiaomi_lavender.git kernel
+          cd kernel
+          BR="${{ inputs.kernel_branch }}"
+          if [ -z "$BR" ]; then
+            for c in 11 eleven 10 ten a11 a10 lineage-18.1 lineage-17.1 18 17; do
+              if git ls-remote --heads origin | grep -qx "refs/heads/$c"; then BR="$c"; break; fi
+            done
+          fi
+          git fetch origin "$BR" && git checkout -f "$BR"
+          echo "BRANCH=$BR" >> $GITHUB_ENV
+
+      - name: Integrate KSU driver
+        run: |
+          cd kernel
+          case "${{ inputs.ksu_variant }}" in
+            ksunext)   URL="https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" ;;
+            backslash) URL="https://raw.githubusercontent.com/backslashxx/KernelSU/next/kernel/setup.sh" ;;
+            sukisu)    URL="https://raw.githubusercontent.com/xiziya/SukiSU_Non-GKI/builtin/kernel/setup.sh" ;;
+            resukisu)  URL="https://raw.githubusercontent.com/rsuntk/ReSukiSU/main/kernel/setup.sh" ;;
+            clean)     URL="" ;;
+          esac
+          [ -n "$URL" ] && curl -LSs "$URL" | sh -s --
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig 2>/dev/null || echo 'source "drivers/kernelsu/Kconfig"' >> drivers/Kconfig
+          grep -q 'kernelsu' drivers/Makefile 2>/dev/null || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+
+      - name: Build
+        run: |
+          cd kernel
+          make O=out ARCH=arm64 lavender_defconfig
+          ./scripts/config --file out/.config -e KALLSYMS -e KALLSYMS_ALL -e KSU
+          grep -q "KSU_MANUAL_HOOK" drivers/kernelsu/Kconfig 2>/dev/null && ./scripts/config --file out/.config -e KSU_MANUAL_HOOK || true
+          make O=out ARCH=arm64 olddefconfig
+          make O=out ARCH=arm64 CC=clang-13 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            -j$(nproc) 2>&1 | tail -25
+          ls -la out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Pack AnyKernel3
+        run: |
+          cd "${{ github.workspace }}"
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb .
+          python3 - <<'EOF'
+          import zipfile, os
+          # Zip AK3 minimal: hanya file yang dibutuhkan installer recovery
+          z = zipfile.ZipFile('AK3-lavender.zip', 'w', zipfile.ZIP_DEFLATED)
+          INCLUDE = ['META-INF/', 'tools/', 'LICENSE', 'anykernel.sh']
+          for item in INCLUDE:
+              if os.path.isdir(item):
+                  for root, _, files in os.walk(item):
+                      for f in files:
+                          p = os.path.join(root, f)
+                          z.write(p, p)
+              else:
+                  z.write(item, item)
+          z.write('Image.gz-dtb', 'Image.gz-dtb', zipfile.ZIP_STORED)
+          z.close()
+          print('AK3-lavender.zip:', os.path.getsize('AK3-lavender.zip'), 'bytes')
+          EOF
+
+      - name: Upload flashable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: lavender-${{ inputs.ksu_variant }}-${{ inputs.kernel_ver }}
+          path: AK3-lavender.zip
+
+      - name: Upload Image.gz-dtb (untuk debug/pack manual)
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ inputs.ksu_variant }}-${{ inputs.kernel_ver }}
+          path: Image.gz-dtb
